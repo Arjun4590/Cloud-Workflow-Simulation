@@ -75,15 +75,53 @@ export class SimulationEngine {
       backendNodes = this.projectSnapshot.resources.filter(r => targetIds.includes(r.id));
     }
 
+    // If no load balancer, check if there is a service routing to pods/backends
     if (backendNodes.length === 0) {
-      backendNodes = this.projectSnapshot.resources.filter(
-        r => r.type === "backend" || r.type === "service" || r.type === "container" || r.type === "pod"
+      const svcNodes = this.projectSnapshot.resources.filter(r => r.type === "service");
+      if (svcNodes.length > 0) {
+        const podTargetIds = this.projectSnapshot.connections
+          .filter(c => svcNodes.some(s => s.id === c.source) && c.type === "routes_to")
+          .map(c => c.target);
+        backendNodes = this.projectSnapshot.resources.filter(r => podTargetIds.includes(r.id));
+      }
+    }
+
+    // If still empty, check for standalone backend resources
+    if (backendNodes.length === 0) {
+      const backends = this.projectSnapshot.resources.filter(r => r.type === "backend");
+      if (backends.length > 0) {
+        backendNodes = backends;
+      }
+    }
+
+    // If still empty, check for pods
+    if (backendNodes.length === 0) {
+      const pods = this.projectSnapshot.resources.filter(r => r.type === "pod");
+      if (pods.length > 0) {
+        backendNodes = pods;
+      }
+    }
+
+    // If still empty, check for standalone containers (exclude containers attached to a pod)
+    if (backendNodes.length === 0) {
+      const podAttachedContainerIds = new Set(
+        this.projectSnapshot.connections
+          .filter(c => c.type === "dependency" && this.getResource(c.target)?.type === "pod")
+          .map(c => c.source)
       );
+      const containers = this.projectSnapshot.resources.filter(
+        r => r.type === "container" && !podAttachedContainerIds.has(r.id)
+      );
+      if (containers.length > 0) {
+        backendNodes = containers;
+      }
     }
 
     if (backendNodes.length === 0) {
       backendNodes = this.projectSnapshot.resources.filter(
-        r => r.type !== "frontend" && r.type !== "api" && r.type !== "load_balancer"
+        r => r.type !== "frontend" && r.type !== "api" && r.type !== "load_balancer" &&
+             r.type !== "image" && r.type !== "registry" && r.type !== "network" &&
+             r.type !== "subnet" && r.type !== "cluster"
       );
     }
 
@@ -108,18 +146,26 @@ export class SimulationEngine {
     const map = new Map<string, ResourceRuntimeInfo>(this.resourceStates);
     if (this.autoscalingEngine) {
       for (const replica of this.autoscalingEngine.getAllReplicas()) {
+        const baseState = this.resourceStates.get(replica.baseResourceId);
+        const isDeadOrDegraded = Boolean(
+          replica.isFailed || 
+          (baseState && (baseState.isFailed || baseState.state === "unavailable" || baseState.state === "degraded"))
+        );
+
         map.set(replica.id, {
           resourceId: replica.id,
           name: replica.name,
           type: "backend",
-          state: replica.state === "ready"
-            ? "ready"
-            : (replica.state === "provisioning" ? "pending" : (replica.state === "draining" ? "running" : "unavailable")),
+          state: isDeadOrDegraded 
+            ? "unavailable" 
+            : (replica.state === "ready"
+                ? "ready"
+                : (replica.state === "provisioning" ? "pending" : (replica.state === "draining" ? "running" : "unavailable"))),
           activeRequests: replica.activeRequests,
           handledRequests: replica.handledRequests,
           failedRequests: replica.failedRequests,
-          isFailed: replica.isFailed,
-          failureReason: replica.failureReason
+          isFailed: isDeadOrDegraded,
+          failureReason: replica.failureReason || baseState?.failureReason
         });
       }
     }
@@ -318,11 +364,13 @@ export class SimulationEngine {
       });
     }
 
-    // Phase 1: Advance infrastructure / dependency execution stages
+    // Phase 1: Reconcile cascading health and advance execution stages
+    this.reconcileHealthState();
     this.processExecutionStages();
 
     // Phase 2: Process traffic routing
     this.processTrafficRouting();
+    this.reconcileHealthState();
 
     // Phase 3: Evaluate Autoscaling policy (if enabled)
     if (this.config.autoscaling?.enabled) {
@@ -417,7 +465,7 @@ export class SimulationEngine {
       const state = this.resourceStates.get(resId);
       if (!state) continue;
 
-      if (state.isFailed) {
+      if (state.isFailed || state.state === "unavailable" || state.state === "degraded") {
         allStageResourcesCompleted = false;
         continue;
       }
@@ -487,15 +535,57 @@ export class SimulationEngine {
     const requestId = `REQ-${String(this.nextRequestCounter++).padStart(3, "0")}`;
 
     // Find client/frontend node
-    const clientNode = this.projectSnapshot.resources.find(
+    let clientNode = this.projectSnapshot.resources.find(
       r => r.type === "frontend" || r.type === "api"
-    ) || this.projectSnapshot.resources[0];
+    );
+
+    // If no frontend/api, look for an entrypoint service or load balancer
+    if (!clientNode) {
+      clientNode = this.projectSnapshot.resources.find(
+        r => r.type === "service" || r.type === "load_balancer"
+      );
+    }
+
+    // If still none, fallback to first non-infrastructure resource
+    if (!clientNode) {
+      clientNode = this.projectSnapshot.resources.find(
+        r => r.type !== "image" && r.type !== "registry" && r.type !== "sql_database" &&
+             r.type !== "nosql_database" && r.type !== "cache" && r.type !== "network" &&
+             r.type !== "subnet" && r.type !== "cluster"
+      ) || this.projectSnapshot.resources[0];
+    }
 
     if (!clientNode) return;
 
+    // Check if client node is degraded or failed
+    const clientState = this.resourceStates.get(clientNode.id);
+    if (clientState && (clientState.isFailed || clientState.state === "unavailable" || clientState.state === "degraded")) {
+      const req: SimulatedRequest = {
+        id: requestId,
+        clientNodeId: clientNode.id,
+        state: "failed",
+        createdAtTick: this.currentTick,
+        completedAtTick: this.currentTick,
+        latencyTicks: 1,
+        path: [clientNode.id],
+        error: `Ingress/Client "${clientState.name}" is degraded or unavailable: ${clientState.failureReason || 'Unavailable'}`
+      };
+      this.requests.push(req);
+      clientState.failedRequests++;
+      this.emitEvent({
+        category: "failure",
+        type: "REQUEST_INGRESS_REJECTED",
+        requestId: req.id,
+        resourceId: clientNode.id,
+        severity: "ERROR",
+        message: `Request ${req.id} rejected at ingress "${clientState.name}": ${clientState.failureReason || 'Ingress is down'}.`
+      });
+      return;
+    }
+
     // Find load balancer connected from client or existing in project
     const lbConn = this.projectSnapshot.connections.find(
-      c => (c.source === clientNode.id || c.target === clientNode.id) &&
+      c => (c.source === clientNode!.id || c.target === clientNode!.id) &&
            (this.getResource(c.target)?.type === "load_balancer" || this.getResource(c.source)?.type === "load_balancer")
     );
 
@@ -511,27 +601,48 @@ export class SimulationEngine {
     let candidateIds: string[] = [];
 
     if (allReplicas.length > 0) {
-      candidateIds = this.autoscalingEngine.getEligibleTargetIds();
+      candidateIds = this.autoscalingEngine.getEligibleTargetIds().filter(id => {
+        const rep = this.autoscalingEngine.getReplica(id);
+        const baseId = rep ? rep.baseResourceId : id;
+        const baseState = this.resourceStates.get(baseId);
+        return !baseState || (!baseState.isFailed && baseState.state !== "degraded" && baseState.state !== "unavailable");
+      });
     } else {
       if (lbNode) {
         candidateIds = this.projectSnapshot.connections
           .filter(c => c.source === lbNode!.id && c.type === "routes_to")
-          .map(c => c.target);
+          .map(c => c.target)
+          .filter(id => {
+            const s = this.resourceStates.get(id);
+            return s && !s.isFailed && s.state !== "degraded" && s.state !== "unavailable";
+          });
 
         if (candidateIds.length === 0) {
           candidateIds = this.projectSnapshot.resources
-            .filter(r => r.type === "backend" || r.type === "service" || r.type === "container" || r.type === "pod")
-            .map(r => r.id);
+            .filter(r => (r.type === "backend" || r.type === "service" || r.type === "pod") && r.id !== lbNode!.id)
+            .map(r => r.id)
+            .filter(id => {
+              const s = this.resourceStates.get(id);
+              return s && !s.isFailed && s.state !== "degraded" && s.state !== "unavailable";
+            });
         }
       } else {
         candidateIds = this.projectSnapshot.connections
-          .filter(c => c.source === clientNode.id && (c.type === "routes_to" || c.type === "dependency"))
-          .map(c => c.target);
+          .filter(c => c.source === clientNode!.id && (c.type === "routes_to" || c.type === "dependency"))
+          .map(c => c.target)
+          .filter(id => {
+            const s = this.resourceStates.get(id);
+            return s && !s.isFailed && s.state !== "degraded" && s.state !== "unavailable";
+          });
 
         if (candidateIds.length === 0) {
           candidateIds = this.projectSnapshot.resources
-            .filter(r => r.id !== clientNode.id)
-            .map(r => r.id);
+            .filter(r => r.id !== clientNode!.id && (r.type === "backend" || r.type === "pod"))
+            .map(r => r.id)
+            .filter(id => {
+              const s = this.resourceStates.get(id);
+              return s && !s.isFailed && s.state !== "degraded" && s.state !== "unavailable";
+            });
         }
       }
     }
@@ -784,23 +895,35 @@ export class SimulationEngine {
       message: `FAILURE INJECTED: Resource "${res?.name || resourceId}" crashed or became unavailable. Reason: ${reason}`
     });
 
-    // Terminate any active requests currently assigned to this failed instance or replica
-    for (const req of this.requests) {
-      const isTarget = req.targetNodeId === resourceId ||
-        (req.targetNodeId && this.autoscalingEngine?.getReplica(req.targetNodeId)?.baseResourceId === resourceId);
+    // Reconcile cascading dependency health
+    this.reconcileHealthState();
 
-      if (req.state === "in_progress" && isTarget) {
+    // Terminate any active requests currently assigned to this failed instance or replica,
+    // or assigned to any instance that has become degraded
+    for (const req of this.requests) {
+      const replica = req.targetNodeId && this.autoscalingEngine
+        ? this.autoscalingEngine.getReplica(req.targetNodeId)
+        : undefined;
+      const baseId = replica ? replica.baseResourceId : req.targetNodeId;
+      const backendState = baseId ? this.resourceStates.get(baseId) : undefined;
+
+      const isTargetDead = req.targetNodeId === resourceId ||
+        (req.targetNodeId && this.autoscalingEngine?.getReplica(req.targetNodeId)?.baseResourceId === resourceId) ||
+        (backendState && (backendState.isFailed || backendState.state === "unavailable" || backendState.state === "degraded"));
+
+      if (req.state === "in_progress" && isTargetDead) {
         req.state = "failed";
-        req.error = `Interrupted by host failure: ${reason}`;
+        const targetName = replica?.name || backendState?.name || res?.name || resourceId;
+        req.error = `Interrupted: host or dependency failed (${backendState?.failureReason || reason})`;
         req.completedAtTick = this.currentTick;
         req.latencyTicks = this.currentTick - req.createdAtTick;
 
         if (req.targetNodeId && this.autoscalingEngine) {
           this.autoscalingEngine.onReplicaRequestCompleted(req.targetNodeId, false);
         }
-        if (res) {
-          res.failedRequests++;
-          res.activeRequests = Math.max(0, res.activeRequests - 1);
+        if (backendState) {
+          backendState.failedRequests++;
+          backendState.activeRequests = Math.max(0, backendState.activeRequests - 1);
         }
 
         this.emitEvent({
@@ -809,7 +932,7 @@ export class SimulationEngine {
           requestId: req.id,
           resourceId: req.targetNodeId,
           severity: "ERROR",
-          message: `Request ${req.id} was aborted due to crash of instance "${res?.name || resourceId}".`
+          message: `Request ${req.id} was aborted due to crash/degradation of "${targetName}".`
         });
       }
     }
@@ -846,7 +969,195 @@ export class SimulationEngine {
       message: `RECOVERY: Resource "${res?.name || resourceId}" has restored health and returned to eligible pool.`
     });
 
+    // Reconcile cascading dependency health: restoring prerequisites heals dependent resources
+    this.reconcileHealthState();
+
     return this.getSnapshot();
+  }
+
+  /**
+   * Reconciles cascading dependency health across all resources in the architecture.
+   * If an upstream prerequisite (dependency, contains, uses, manages, or routes_to)
+   * fails or degrades, dependent resources transition to 'degraded' with clear diagnostic reasons.
+   * When prerequisites are restored, degraded resources return to 'ready' (or 'pending').
+   */
+  private reconcileHealthState(): void {
+    const directFailedIds = new Set<string>();
+    for (const [id, info] of this.resourceStates.entries()) {
+      if (info.isFailed) {
+        directFailedIds.add(id);
+      }
+    }
+
+    // Iterative fixed-point propagation to handle multi-hop chains (e.g. Image -> Container -> Pod -> Service / Deployment)
+    const degradedMap = new Map<string, string>(); // resourceId -> degradation reason
+    let changed = true;
+    let iteration = 0;
+    const maxIterations = this.projectSnapshot.resources.length + 2;
+
+    while (changed && iteration < maxIterations) {
+      changed = false;
+      iteration++;
+
+      for (const res of this.projectSnapshot.resources) {
+        if (directFailedIds.has(res.id)) {
+          continue; // Directly failed nodes maintain explicit failure
+        }
+
+        const isCurrentlyMarkedDegraded = degradedMap.has(res.id);
+        let newDegradationReason: string | undefined = undefined;
+
+        // Check 1: incoming 'dependency' edges (res depends on source)
+        // e.g. Container -> Pod (Pod depends on Container), Image -> Container
+        const incomingDeps = this.projectSnapshot.connections.filter(
+          c => c.target === res.id && c.type === "dependency"
+        );
+        for (const dep of incomingDeps) {
+          const isSourceDead = directFailedIds.has(dep.source) || degradedMap.has(dep.source);
+          if (isSourceDead) {
+            const sourceName = this.resourceStates.get(dep.source)?.name || dep.source;
+            newDegradationReason = `Prerequisite "${sourceName}" is unavailable`;
+            break;
+          }
+        }
+
+        // Check 2: incoming 'contains' edges (source contains res)
+        // e.g. Cluster -> Node -> Pod, Subnet -> Cluster
+        if (!newDegradationReason) {
+          const incomingContains = this.projectSnapshot.connections.filter(
+            c => c.target === res.id && c.type === "contains"
+          );
+          for (const cont of incomingContains) {
+            const isHostDead = directFailedIds.has(cont.source) || degradedMap.has(cont.source);
+            if (isHostDead) {
+              const hostName = this.resourceStates.get(cont.source)?.name || cont.source;
+              newDegradationReason = `Host container/cluster "${hostName}" is offline`;
+              break;
+            }
+          }
+        }
+
+        // Check 3: outgoing 'uses' edges (res uses target)
+        // e.g. Backend -> Database / Cache
+        if (!newDegradationReason) {
+          const outgoingUses = this.projectSnapshot.connections.filter(
+            c => c.source === res.id && c.type === "uses"
+          );
+          for (const use of outgoingUses) {
+            const isTargetDead = directFailedIds.has(use.target) || degradedMap.has(use.target);
+            if (isTargetDead) {
+              const targetName = this.resourceStates.get(use.target)?.name || use.target;
+              newDegradationReason = `Downstream dependency "${targetName}" is offline`;
+              break;
+            }
+          }
+        }
+
+        // Check 4: outgoing 'routes_to' edges (res routes traffic to target)
+        // e.g. Service -> Pod, Load Balancer -> Backend
+        if (!newDegradationReason) {
+          const outgoingRoutes = this.projectSnapshot.connections.filter(
+            c => c.source === res.id && c.type === "routes_to"
+          );
+          if (outgoingRoutes.length > 0) {
+            const allTargetsDead = outgoingRoutes.every(
+              r => directFailedIds.has(r.target) || degradedMap.has(r.target)
+            );
+            if (allTargetsDead) {
+              newDegradationReason = `All target endpoints are unavailable (0/${outgoingRoutes.length} healthy)`;
+            }
+          }
+        }
+
+        // Check 5: outgoing 'manages' edges (res manages target)
+        // e.g. Deployment -> Pod
+        if (!newDegradationReason) {
+          const outgoingManages = this.projectSnapshot.connections.filter(
+            c => c.source === res.id && c.type === "manages"
+          );
+          if (outgoingManages.length > 0) {
+            const allTargetsDead = outgoingManages.every(
+              m => directFailedIds.has(m.target) || degradedMap.has(m.target)
+            );
+            if (allTargetsDead) {
+              const managedNames = outgoingManages.map(m => this.resourceStates.get(m.target)?.name || m.target).join(", ");
+              newDegradationReason = `Managed replica (${managedNames}) has crashed`;
+            }
+          }
+        }
+
+        if (newDegradationReason && !isCurrentlyMarkedDegraded) {
+          degradedMap.set(res.id, newDegradationReason);
+          changed = true;
+        } else if (!newDegradationReason && isCurrentlyMarkedDegraded) {
+          degradedMap.delete(res.id);
+          changed = true;
+        }
+      }
+    }
+
+    // Apply state transitions to resourceStates and replicas
+    for (const [id, info] of this.resourceStates.entries()) {
+      if (info.isFailed) {
+        continue;
+      }
+
+      const degradationReason = degradedMap.get(id);
+
+      if (degradationReason) {
+        if (info.state !== "degraded") {
+          info.state = "degraded";
+          info.failureReason = degradationReason;
+          this.emitEvent({
+            category: "failure",
+            type: "CASCADING_FAILURE",
+            resourceId: id,
+            severity: "WARNING",
+            message: `CASCADING DEGRADATION: Resource "${info.name}" degraded: ${degradationReason}.`
+          });
+        } else {
+          info.failureReason = degradationReason;
+        }
+
+        // Mark associated virtual replicas as failed/degraded
+        if (this.autoscalingEngine) {
+          for (const rep of this.autoscalingEngine.getAllReplicas()) {
+            if (rep.baseResourceId === id || rep.id === id) {
+              rep.isFailed = true;
+              rep.failureReason = degradationReason;
+            }
+          }
+        }
+      } else {
+        // If it was degraded, recover it
+        if (info.state === "degraded") {
+          const stageIndex = this.plan.stages.findIndex(s => s.resourceIds.includes(id));
+          const hasCompletedStage = info.completedAtTick !== undefined ||
+            (stageIndex !== -1 && this.currentStageIndex > stageIndex) ||
+            this.currentStageIndex >= this.plan.stages.length;
+
+          info.state = hasCompletedStage ? "ready" : "pending";
+          info.failureReason = undefined;
+
+          this.emitEvent({
+            category: "recovery",
+            type: "CASCADING_RECOVERY",
+            resourceId: id,
+            severity: "SUCCESS",
+            message: `CASCADING RECOVERY: Resource "${info.name}" returned to READY as its dependencies recovered.`
+          });
+
+          if (this.autoscalingEngine) {
+            for (const rep of this.autoscalingEngine.getAllReplicas()) {
+              if (rep.baseResourceId === id || rep.id === id) {
+                rep.isFailed = false;
+                rep.failureReason = undefined;
+              }
+            }
+          }
+        }
+      }
+    }
   }
 
   /**

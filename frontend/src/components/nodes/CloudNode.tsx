@@ -52,6 +52,9 @@ const CloudNode = ({ data }: CloudNodeProps) => {
   } else if (isFailed) {
     borderClass = 'border-red-500 shadow-md ring-2 ring-red-400 animate-pulse';
     bgClass = 'bg-red-50/50';
+  } else if (runtimeState === 'degraded') {
+    borderClass = 'border-amber-500 shadow-sm ring-2 ring-amber-300';
+    bgClass = 'bg-amber-50/40';
   } else if (runtimeState === 'running') {
     borderClass = 'border-blue-500 shadow-md ring-2 ring-blue-300 animate-pulse';
     bgClass = 'bg-blue-50/30';
@@ -93,6 +96,13 @@ const CloudNode = ({ data }: CloudNodeProps) => {
             <span className="flex items-center gap-1 bg-red-600 text-white text-[10px] font-bold px-1.5 py-0.5 rounded-full shadow">
               <Skull size={10} /> FAILED
             </span>
+          ) : runtimeState === 'degraded' ? (
+            <span 
+              className="flex items-center gap-1 bg-amber-600 text-white text-[10px] font-bold px-1.5 py-0.5 rounded-full shadow animate-pulse" 
+              title={runtimeInfo?.failureReason || 'Degraded due to dependency failure'}
+            >
+              <AlertTriangle size={10} /> DEGRADED
+            </span>
           ) : runtimeState === 'running' ? (
             <span className="flex items-center gap-1 bg-blue-600 text-white text-[10px] font-bold px-1.5 py-0.5 rounded-full shadow animate-pulse">
               <Zap size={10} /> {activeRequests > 0 ? `${activeRequests} Active` : 'RUNNING'}
@@ -112,7 +122,15 @@ const CloudNode = ({ data }: CloudNodeProps) => {
       <Handle type="target" position={Position.Top} className="w-2.5 h-2.5 !bg-slate-400" />
       
       <div className="flex items-center space-x-2.5 mb-2">
-        <div className={`p-1.5 rounded-md ${isFailed ? 'bg-red-100 text-red-600' : runtimeState === 'running' ? 'bg-blue-100 text-blue-600' : 'bg-slate-100 text-slate-700'}`}>
+        <div className={`p-1.5 rounded-md ${
+          isFailed 
+            ? 'bg-red-100 text-red-600' 
+            : runtimeState === 'degraded'
+              ? 'bg-amber-100 text-amber-700'
+              : runtimeState === 'running' 
+                ? 'bg-blue-100 text-blue-600' 
+                : 'bg-slate-100 text-slate-700'
+        }`}>
           <Icon size={18} />
         </div>
         <div className="flex-1 min-w-0">
@@ -204,7 +222,12 @@ const CloudNode = ({ data }: CloudNodeProps) => {
 
       {/* Quick Interactive Failure Toggle in Simulation */}
       {isSimulationActive && (
-        <div className="mt-2 pt-1 border-t border-slate-100 flex justify-end">
+        <div className="mt-2 pt-1 border-t border-slate-100 flex justify-between items-center">
+          {runtimeState === 'degraded' && !isFailed ? (
+            <span className="text-[9px] text-amber-700 font-semibold truncate max-w-[110px]" title={runtimeInfo?.failureReason}>
+              Dep. offline
+            </span>
+          ) : <span />}
           <button
             onClick={handleToggleFailure}
             className={`text-[10px] font-medium px-2 py-0.5 rounded flex items-center gap-1 transition-colors ${

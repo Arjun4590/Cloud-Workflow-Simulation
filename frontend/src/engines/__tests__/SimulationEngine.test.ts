@@ -357,4 +357,133 @@ describe("SimulationEngine", () => {
       expect(project.resources.length).toBe(initialResourcesCount);
     });
   });
+
+  describe("Cascading Failure & Custom Workflow Dependency Propagation", () => {
+    const createKubernetesCustomWorkflow = (): CloudProject => ({
+      id: "custom-k8s-workflow",
+      name: "Custom Kubernetes App Stack",
+      resources: [
+        { id: "img1", name: "Image", type: "image", configuration: { name: "image-1", tag: "latest" } },
+        { id: "cnt1", name: "Container", type: "container", configuration: { name: "container-1", image: "image-1", port: 8080 } },
+        { id: "pod1", name: "Pod", type: "pod", configuration: { name: "pod-1", replicas: 1 } },
+        { id: "svc1", name: "Service", type: "service", configuration: { name: "service-1", port: 80, targetPort: 8080 } },
+        { id: "dep1", name: "Deployment", type: "deployment", configuration: { name: "deployment-1", replicas: 1, image: "image-1" } }
+      ],
+      connections: [
+        { id: "c-img-cnt", source: "img1", target: "cnt1", type: "dependency" },
+        { id: "c-cnt-pod", source: "cnt1", target: "pod1", type: "dependency" },
+        { id: "c-svc-pod", source: "svc1", target: "pod1", type: "routes_to" },
+        { id: "c-dep-pod", source: "dep1", target: "pod1", type: "manages" }
+      ]
+    });
+
+    it("should cascade degradation from crashed container down to pod, service, and deployment", () => {
+      const project = createKubernetesCustomWorkflow();
+      const engine = new SimulationEngine(project, { totalRequests: 5 });
+
+      // Step through all stages to complete initial boot
+      for (let i = 0; i < 6; i++) {
+        engine.step();
+      }
+
+      const initialSnap = engine.getSnapshot();
+      expect(["completed", "ready", "running"]).toContain(initialSnap.resources["cnt1"].state);
+      expect(["completed", "ready", "running"]).toContain(initialSnap.resources["pod1"].state);
+      expect(["completed", "ready", "running"]).toContain(initialSnap.resources["svc1"].state);
+      expect(["completed", "ready", "running"]).toContain(initialSnap.resources["dep1"].state);
+
+      // Inject failure on container-1
+      engine.injectFailure("cnt1", "OOMKilled - container crashed");
+
+      const failedSnap = engine.getSnapshot();
+      // 1. Container is directly failed
+      expect(failedSnap.resources["cnt1"].isFailed).toBe(true);
+      expect(failedSnap.resources["cnt1"].state).toBe("unavailable");
+
+      // 2. Pod is degraded because its prerequisite container is dead
+      expect(failedSnap.resources["pod1"].state).toBe("degraded");
+      expect(failedSnap.resources["pod1"].failureReason).toContain("container-1");
+
+      // 3. Service is degraded because all its backing endpoints (pod1) are dead
+      expect(failedSnap.resources["svc1"].state).toBe("degraded");
+      expect(failedSnap.resources["svc1"].failureReason).toContain("target endpoints");
+
+      // 4. Deployment is degraded because its managed replica has crashed
+      expect(failedSnap.resources["dep1"].state).toBe("degraded");
+      expect(failedSnap.resources["dep1"].failureReason).toContain("pod-1");
+
+      // 5. Upstream image remains ready
+      expect(["completed", "ready"]).toContain(failedSnap.resources["img1"].state);
+
+      // Check cascading events were emitted
+      expect(failedSnap.events.some(e => e.type === "CASCADING_FAILURE" && e.resourceId === "pod1")).toBe(true);
+      expect(failedSnap.events.some(e => e.type === "CASCADING_FAILURE" && e.resourceId === "svc1")).toBe(true);
+      expect(failedSnap.events.some(e => e.type === "CASCADING_FAILURE" && e.resourceId === "dep1")).toBe(true);
+    });
+
+    it("should recover pod, service, and deployment back to ready when container is revived", () => {
+      const project = createKubernetesCustomWorkflow();
+      const engine = new SimulationEngine(project, { totalRequests: 5 });
+
+      for (let i = 0; i < 6; i++) engine.step();
+
+      // Crash container
+      engine.injectFailure("cnt1", "Crash");
+      expect(engine.getSnapshot().resources["pod1"].state).toBe("degraded");
+
+      // Revive container
+      engine.recoverResource("cnt1");
+
+      const recoveredSnap = engine.getSnapshot();
+      expect(recoveredSnap.resources["cnt1"].isFailed).toBe(false);
+      expect(["completed", "ready"]).toContain(recoveredSnap.resources["cnt1"].state);
+
+      // Pod, Service, and Deployment automatically restored to READY!
+      expect(["completed", "ready"]).toContain(recoveredSnap.resources["pod1"].state);
+      expect(recoveredSnap.resources["pod1"].failureReason).toBeUndefined();
+
+      expect(["completed", "ready"]).toContain(recoveredSnap.resources["svc1"].state);
+      expect(recoveredSnap.resources["svc1"].failureReason).toBeUndefined();
+
+      expect(["completed", "ready"]).toContain(recoveredSnap.resources["dep1"].state);
+      expect(recoveredSnap.resources["dep1"].failureReason).toBeUndefined();
+
+      // Check recovery events were emitted
+      expect(recoveredSnap.events.some(e => e.type === "CASCADING_RECOVERY" && e.resourceId === "pod1")).toBe(true);
+      expect(recoveredSnap.events.some(e => e.type === "CASCADING_RECOVERY" && e.resourceId === "svc1")).toBe(true);
+    });
+
+    it("should degrade backend when its database dependency crashes", () => {
+      const project: CloudProject = {
+        id: "db-dep-proj",
+        name: "DB Dependency Test",
+        resources: [
+          { id: "fe", name: "FE", type: "frontend", configuration: { name: "frontend", framework: "react" } },
+          { id: "bk", name: "BK", type: "backend", configuration: { name: "backend", runtime: "node" } },
+          { id: "db", name: "DB", type: "sql_database", configuration: { name: "database", type: "Postgres" } }
+        ],
+        connections: [
+          { id: "c1", source: "fe", target: "bk", type: "routes_to" },
+          { id: "c2", source: "bk", target: "db", type: "uses" }
+        ]
+      };
+
+      const engine = new SimulationEngine(project);
+      for (let i = 0; i < 4; i++) engine.step();
+
+      expect(["completed", "ready", "running"]).toContain(engine.getSnapshot().resources["bk"].state);
+
+      // Crash database
+      engine.injectFailure("db", "Disk full");
+      const snap = engine.getSnapshot();
+      expect(snap.resources["db"].isFailed).toBe(true);
+      expect(snap.resources["bk"].state).toBe("degraded");
+      expect(snap.resources["bk"].failureReason).toContain("database");
+
+      // Revive database
+      engine.recoverResource("db");
+      const revSnap = engine.getSnapshot();
+      expect(["completed", "ready"]).toContain(revSnap.resources["bk"].state);
+    });
+  });
 });

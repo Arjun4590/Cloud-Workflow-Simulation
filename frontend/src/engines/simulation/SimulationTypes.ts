@@ -15,7 +15,8 @@ export type ResourceRuntimeState =
   | "running"
   | "completed"
   | "failed"
-  | "unavailable";
+  | "unavailable"
+  | "degraded";
 
 export type RequestRuntimeState = 
   | "queued"
