@@ -20,6 +20,7 @@ export interface VirtualReplica {
   drainStartedTick?: number;
   terminatedTick?: number;
   databaseNodeId?: string;
+  downstreamNodeIds?: string[];
 }
 
 export interface AutoscalingConfig {

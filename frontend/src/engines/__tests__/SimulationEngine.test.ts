@@ -1,5 +1,8 @@
 import { describe, it, expect } from "vitest";
 import { SimulationEngine } from "../simulation/SimulationEngine";
+import { useSimulationStore } from "../../store/simulationStore";
+import { useWorkflowStore } from "../../store/workflowStore";
+import { DEMO_SCENARIOS } from "../../config/demoScenarios";
 import type { CloudProject } from "../../types/workflow";
 
 describe("SimulationEngine", () => {
@@ -484,6 +487,219 @@ describe("SimulationEngine", () => {
       engine.recoverResource("db");
       const revSnap = engine.getSnapshot();
       expect(["completed", "ready"]).toContain(revSnap.resources["bk"].state);
+    });
+  });
+
+  describe("Node Property Sync & Cache/Multi-Dependency Modeling", () => {
+    it("should inherit Load Balancer configuration.algorithm when config.routingAlgorithm is omitted", () => {
+      const project = createValidHaProject();
+      const lb = project.resources.find(r => r.id === "lb1")!;
+      lb.configuration.algorithm = "least_connections";
+
+      const engine = new SimulationEngine(project);
+      expect(engine.getConfig().routingAlgorithm).toBe("least_connections");
+    });
+
+    it("should respect Deployment/Pod replicas property in fixed capacity mode", () => {
+      const project: CloudProject = {
+        id: "k8s-rep-proj",
+        name: "Deployment Replicas Test",
+        resources: [
+          { id: "svc1", name: "Svc", type: "service", configuration: { name: "svc", port: 80, targetPort: 8080 } },
+          { id: "pod1", name: "Pod", type: "pod", configuration: { name: "app-pod", replicas: 1 } },
+          { id: "dep1", name: "Dep", type: "deployment", configuration: { name: "app-dep", replicas: 3, image: "app:v1" } }
+        ],
+        connections: [
+          { id: "c1", source: "svc1", target: "pod1", type: "routes_to" },
+          { id: "c2", source: "dep1", target: "pod1", type: "manages" }
+        ]
+      };
+
+      const engine = new SimulationEngine(project, {
+        totalRequests: 6,
+        requestIntervalTicks: 1,
+        processingTicksPerRequest: 2,
+        autoscaling: {
+          enabled: false,
+          minReplicas: 2,
+          initialReplicas: 2,
+          maxReplicas: 5,
+          scaleOutThreshold: 80,
+          scaleInThreshold: 30,
+          scaleOutCooldown: 3,
+          scaleInCooldown: 5,
+          modeledCapacityPerReplica: 3,
+          scaleOutIncrement: 1,
+          scaleInDecrement: 1,
+          startupDelayTicks: 1
+        }
+      });
+
+      const snapInit = engine.getSnapshot();
+      const replicas = Object.values(snapInit.virtualReplicas || {});
+      expect(replicas.length).toBe(3);
+
+      for (let i = 0; i < 12; i++) engine.step();
+      const snapEnd = engine.getSnapshot();
+      // Round robin across 3 pod replicas should send 2 requests to each replica
+      const handledCounts = Object.values(snapEnd.virtualReplicas || {}).map(r => r.handledRequests);
+      expect(handledCounts).toEqual([2, 2, 2]);
+    });
+
+    it("should model Cache Hit vs Cache Miss when backend uses both Cache and SQL Database", () => {
+      const project: CloudProject = {
+        id: "cache-db-proj",
+        name: "Cache + DB Test",
+        resources: [
+          { id: "fe", name: "FE", type: "frontend", configuration: { name: "fe", framework: "react" } },
+          { id: "bk", name: "BK", type: "backend", configuration: { name: "bk", runtime: "node" } },
+          { id: "cache1", name: "Cache", type: "cache", configuration: { name: "redis", engine: "redis" } },
+          { id: "db1", name: "DB", type: "sql_database", configuration: { name: "postgres", type: "Postgres", storage: "10GB" } }
+        ],
+        connections: [
+          { id: "c1", source: "fe", target: "bk", type: "routes_to" },
+          { id: "c2", source: "bk", target: "cache1", type: "uses" },
+          { id: "c3", source: "bk", target: "db1", type: "uses" }
+        ]
+      };
+
+      const engine = new SimulationEngine(project, {
+        totalRequests: 4,
+        requestIntervalTicks: 1,
+        processingTicksPerRequest: 3
+      });
+
+      for (let i = 0; i < 12; i++) engine.step();
+
+      const snap = engine.getSnapshot();
+      expect(snap.events.some(e => e.type === "CACHE_HIT")).toBe(true);
+      expect(snap.events.some(e => e.type === "CACHE_MISS")).toBe(true);
+      expect(snap.events.some(e => e.type === "DATABASE_OPERATION_COMPLETED")).toBe(true);
+      expect(snap.events.some(e => e.type === "CACHE_OPERATION_COMPLETED")).toBe(true);
+    });
+
+    it("should enforce topological boot order before routing requests to pending downstream nodes", () => {
+      const project: CloudProject = {
+        id: "boot-order-proj",
+        name: "3-Stage Boot Order Test",
+        resources: [
+          { id: "img1", name: "Image", type: "image", configuration: { name: "app-img", tag: "v1" } },
+          { id: "cnt1", name: "Container", type: "container", configuration: { name: "app-cnt", image: "app-img:v1", port: 8080 } },
+          { id: "pod1", name: "Pod", type: "pod", configuration: { name: "app-pod", replicas: 1 } },
+          { id: "svc1", name: "Service", type: "service", configuration: { name: "app-svc", port: 80, targetPort: 8080 } }
+        ],
+        connections: [
+          { id: "c1", source: "img1", target: "cnt1", type: "dependency" },
+          { id: "c2", source: "cnt1", target: "pod1", type: "dependency" },
+          { id: "c3", source: "svc1", target: "pod1", type: "routes_to" }
+        ]
+      };
+
+      const engine = new SimulationEngine(project, { totalRequests: 3, requestIntervalTicks: 1 });
+
+      // Stage 1 (ticks 1-2), Stage 2 (ticks 3-4), Stage 3 (ticks 5-6)
+      for (let t = 1; t <= 5; t++) {
+        const s = engine.step();
+        expect(s.requests.length).toBe(0); // Pod not ready yet!
+      }
+      expect(engine.getSnapshot().events.some(e => e.type === "BOOT_STAGE_WAIT")).toBe(true);
+
+      // Tick 6 finishes Stage 3 (Pod ready) and begins routing REQ-001
+      const s6 = engine.step();
+      expect(s6.currentStageIndex).toBe(3);
+      expect(s6.requests.length).toBe(1);
+    });
+  });
+
+  describe("SimulationStore Config Isolation & Custom Workload Controls", () => {
+    it("should reset simulation config cleanly when switching from Scenario F to Scenario C", () => {
+      const scenarioF = DEMO_SCENARIOS.find(s => s.id === "scenario-f")!;
+      const scenarioC = DEMO_SCENARIOS.find(s => s.id === "scenario-c")!;
+
+      const store = useSimulationStore.getState();
+      store.initSimulation(scenarioF.project, scenarioF.simulationConfig, true);
+
+      let snap = useSimulationStore.getState().snapshot!;
+      expect(snap.config.autoscaling.enabled).toBe(true);
+      expect(snap.config.totalRequests).toBe(24);
+
+      // Switch to Scenario C (which has no simulationConfig overrides)
+      store.initSimulation(scenarioC.project, scenarioC.simulationConfig, true);
+      snap = useSimulationStore.getState().snapshot!;
+      expect(snap.config.autoscaling.enabled).toBe(false);
+      expect(snap.config.totalRequests).toBe(8);
+    });
+
+    it("should apply custom workload configuration updates via setSimulationConfig", () => {
+      const project = createValidHaProject();
+      const store = useSimulationStore.getState();
+      store.initSimulation(project, undefined, true);
+
+      store.setSimulationConfig({
+        totalRequests: 25,
+        requestIntervalTicks: 1,
+        processingTicksPerRequest: 5,
+        respectBootOrder: false
+      });
+
+      const snap = useSimulationStore.getState().snapshot!;
+      expect(snap.config.totalRequests).toBe(25);
+      expect(snap.config.requestIntervalTicks).toBe(1);
+      expect(snap.config.processingTicksPerRequest).toBe(5);
+      expect(snap.config.respectBootOrder).toBe(false);
+    });
+
+    it("should support full end-to-end custom workflow lifecycle across WorkflowStore and SimulationStore", () => {
+      const wfStore = useWorkflowStore.getState();
+      const simStore = useSimulationStore.getState();
+
+      // 1. Load Scenario B and verify live validation passes cleanly
+      const scenarioB = DEMO_SCENARIOS.find(s => s.id === "scenario-b")!;
+      wfStore.loadDemoScenario(scenarioB.project, scenarioB.positions);
+      expect(useWorkflowStore.getState().validationResult?.valid).toBe(true);
+
+      // 2. Clear canvas cleanly
+      wfStore.clearProject();
+      expect(useWorkflowStore.getState().project.resources.length).toBe(0);
+
+      // 3. Build a custom workflow and sync Load Balancer algorithm from Properties Panel
+      const customProj = createValidHaProject();
+      wfStore.loadDemoScenario(customProj, {});
+      wfStore.updateResource("lb1", { name: "Ingress-LB", algorithm: "least_connections" });
+      simStore.initSimulation(useWorkflowStore.getState().project, undefined, true);
+      expect(useSimulationStore.getState().snapshot?.config.routingAlgorithm).toBe("least_connections");
+
+      // 4. Apply High-Load Preset via store and verify scale-out triggers on custom workflow
+      simStore.setSimulationConfig({
+        totalRequests: 24,
+        requestIntervalTicks: 1,
+        processingTicksPerRequest: 4
+      });
+      simStore.setAutoscalingConfig({
+        enabled: true,
+        minReplicas: 2,
+        initialReplicas: 2,
+        maxReplicas: 5,
+        scaleOutThreshold: 70,
+        scaleInThreshold: 25,
+        scaleOutCooldown: 2,
+        scaleInCooldown: 3,
+        modeledCapacityPerReplica: 2,
+        startupDelayTicks: 0
+      });
+
+      for (let i = 0; i < 8; i++) {
+        simStore.step();
+      }
+      const snap = useSimulationStore.getState().snapshot!;
+      expect(snap.autoscaling?.scaleOutCount).toBeGreaterThan(0);
+      expect(snap.autoscaling?.currentTotalReplicas).toBeGreaterThan(2);
+
+      // 5. Clear canvas and reset simulation config back to defaults
+      wfStore.clearProject();
+      simStore.initSimulation(useWorkflowStore.getState().project, undefined, true);
+      expect(useSimulationStore.getState().snapshot?.config.autoscaling.enabled).toBe(false);
+      expect(useSimulationStore.getState().snapshot?.config.totalRequests).toBe(8);
     });
   });
 });

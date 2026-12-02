@@ -37,9 +37,11 @@ const CloudNode = ({ data }: CloudNodeProps) => {
   const activeRequests = runtimeInfo?.activeRequests ?? 0;
 
   // Virtual replicas associated with this backend instance
+  const isAutoscaleEnabled = snapshot?.config.autoscaling.enabled ?? false;
   const associatedReplicas = snapshot?.virtualReplicas
     ? Object.values(snapshot.virtualReplicas).filter(r => r.baseResourceId === resource.id || r.id === resource.id)
     : [];
+  const showReplicaPool = isSimulationActive && (isAutoscaleEnabled || associatedReplicas.length > 1) && associatedReplicas.length > 0;
   const readyReplicas = associatedReplicas.filter(r => r.state === "ready" && !r.isFailed);
   const provisioningReplicas = associatedReplicas.filter(r => r.state === "provisioning");
   const drainingReplicas = associatedReplicas.filter(r => r.state === "draining");
@@ -169,7 +171,7 @@ const CloudNode = ({ data }: CloudNodeProps) => {
       ) : null}
 
       {/* Autoscaling Replicas Display on Backend Node */}
-      {associatedReplicas.length > 0 && isSimulationActive && (
+      {showReplicaPool && (
         <div className="mt-2 pt-2 border-t border-slate-100 text-[11px] space-y-1">
           <div className="flex justify-between items-center text-slate-700">
             <span className="font-semibold flex items-center gap-1 text-[10px]">

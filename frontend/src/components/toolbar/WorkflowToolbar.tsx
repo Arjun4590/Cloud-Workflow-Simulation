@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useWorkflowStore } from "../../store/workflowStore";
 import { useSimulationStore } from "../../store/simulationStore";
 import { DEMO_SCENARIOS } from "../../config/demoScenarios";
@@ -7,7 +7,7 @@ import AutoscalingSettingsModal from "../modals/AutoscalingSettingsModal";
 import { 
   Save, Undo, Redo, Trash2, CheckCircle2, 
   Play, Pause, StepForward, RotateCcw, 
-  Activity, Sliders, TrendingUp
+  Activity, Sliders, TrendingUp, FilePlus2
 } from "lucide-react";
 
 export default function WorkflowToolbar() {
@@ -19,9 +19,11 @@ export default function WorkflowToolbar() {
     history, 
     futureHistory, 
     saveProject,
+    clearProject,
     deleteResource,
     selectedResourceId,
     runAnalysis,
+    syncAnalysis,
     setAnalysisPanelOpen,
     loadDemoScenario
   } = useWorkflowStore();
@@ -45,11 +47,17 @@ export default function WorkflowToolbar() {
 
   const [selectedDemoId, setSelectedDemoId] = useState<string>("");
   const [isAutoscalingSettingsOpen, setIsAutoscalingSettingsOpen] = useState<boolean>(false);
+  const skipNextAutoInitRef = useRef<boolean>(false);
 
-  // Auto initialize or re-initialize simulation when project structure changes
+  // Auto initialize or re-initialize simulation & live validation when project structure changes
   useEffect(() => {
+    syncAnalysis();
+    if (skipNextAutoInitRef.current) {
+      skipNextAutoInitRef.current = false;
+      return;
+    }
     initSimulation(project);
-  }, [project, initSimulation]);
+  }, [project, initSimulation, syncAnalysis]);
 
   const handleNameChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     updateProjectName(e.target.value);
@@ -58,6 +66,15 @@ export default function WorkflowToolbar() {
   const handleSave = () => {
     saveProject();
     alert("Project saved successfully!");
+  };
+
+  const handleClearCanvas = () => {
+    if (project.resources.length === 0) return;
+    skipNextAutoInitRef.current = true;
+    clearProject();
+    setSelectedDemoId("");
+    const emptyProj = useWorkflowStore.getState().project;
+    initSimulation(emptyProj, undefined, true);
   };
 
   const handleDelete = () => {
@@ -73,8 +90,9 @@ export default function WorkflowToolbar() {
 
     const demo = DEMO_SCENARIOS.find(d => d.id === demoId);
     if (demo) {
+      skipNextAutoInitRef.current = true;
       loadDemoScenario(demo.project, demo.positions);
-      initSimulation(demo.project, demo.simulationConfig);
+      initSimulation(demo.project, demo.simulationConfig, true);
       setActiveTab(demo.simulationConfig?.autoscaling?.enabled ? "autoscaling" : "simulation");
     }
   };
@@ -83,12 +101,18 @@ export default function WorkflowToolbar() {
     if (isPlaying) {
       pause();
     } else {
-      if (!snapshot || snapshot.status === "idle" || snapshot.status === "completed" || snapshot.status === "failed") {
+      if (!snapshot || snapshot.status === "idle" || snapshot.status === "completed") {
         initSimulation(project, snapshot?.config);
+      }
+      const latestSnap = useSimulationStore.getState().snapshot;
+      if (latestSnap?.status === "failed") {
+        runAnalysis();
+        setActiveTab("validation");
+        return;
       }
       start();
       setAnalysisPanelOpen(true);
-      setActiveTab(snapshot?.config.autoscaling.enabled ? "autoscaling" : "simulation");
+      setActiveTab(latestSnap?.config.autoscaling.enabled ? "autoscaling" : "simulation");
     }
   };
 
@@ -96,9 +120,15 @@ export default function WorkflowToolbar() {
     if (!snapshot || snapshot.status === "idle") {
       initSimulation(project, snapshot?.config);
     }
+    const latestSnap = useSimulationStore.getState().snapshot;
+    if (latestSnap?.status === "failed") {
+      runAnalysis();
+      setActiveTab("validation");
+      return;
+    }
     step();
     setAnalysisPanelOpen(true);
-    setActiveTab(snapshot?.config.autoscaling.enabled ? "autoscaling" : "simulation");
+    setActiveTab(latestSnap?.config.autoscaling.enabled ? "autoscaling" : "simulation");
   };
 
   const handleAlgorithmChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
@@ -160,9 +190,17 @@ export default function WorkflowToolbar() {
       </div>
 
       {/* Middle: Standard Architecture Tools */}
-      <div className="flex items-center space-x-1.5">
+      <div className="flex items-center space-x-1">
         <button onClick={handleSave} className="p-1.5 text-slate-600 hover:text-blue-600 hover:bg-slate-100 rounded transition-colors" title="Save Project">
           <Save size={16} />
+        </button>
+        <button 
+          onClick={handleClearCanvas} 
+          disabled={project.resources.length === 0}
+          className="p-1.5 text-slate-600 hover:text-blue-600 hover:bg-slate-100 rounded disabled:opacity-40 transition-colors" 
+          title="New / Clear Canvas"
+        >
+          <FilePlus2 size={16} />
         </button>
         <button onClick={undo} disabled={history.length === 0} className="p-1.5 text-slate-600 hover:text-blue-600 hover:bg-slate-100 rounded disabled:opacity-40 transition-colors" title="Undo">
           <Undo size={16} />
@@ -209,7 +247,7 @@ export default function WorkflowToolbar() {
             id="btn-autoscaling-settings"
             onClick={() => setIsAutoscalingSettingsOpen(true)}
             className="p-1 text-slate-500 hover:text-indigo-600 hover:bg-slate-200/60 rounded ml-0.5 transition-colors"
-            title="Configure Autoscaling Thresholds & Cooldowns"
+            title="Configure Traffic Workload & Autoscaling Policy"
           >
             <Sliders size={13} />
           </button>

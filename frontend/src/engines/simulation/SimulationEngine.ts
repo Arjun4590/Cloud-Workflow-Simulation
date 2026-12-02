@@ -42,6 +42,8 @@ export class SimulationEngine {
   private recoveryCount: number = 0;
   private nextEventCounter: number = 1;
   private nextRequestCounter: number = 1;
+  private bootCompletedTick?: number;
+  private bootWaitLogged: boolean = false;
 
   // Active path and edge highlights for UI rendering
   private activeEdgeIds: Set<string> = new Set();
@@ -50,7 +52,18 @@ export class SimulationEngine {
   constructor(project: CloudProject, config: Partial<SimulationConfig> = {}) {
     // Snapshot project to avoid mutations
     this.projectSnapshot = JSON.parse(JSON.stringify(project));
-    this.config = { ...DEFAULT_SIMULATION_CONFIG, ...config };
+
+    // Inherit Load Balancer node's configured algorithm unless explicitly overridden
+    const lbNode = this.projectSnapshot.resources.find(r => r.type === "load_balancer");
+    const lbAlgo = lbNode?.configuration?.algorithm;
+    const inferredAlgo: RoutingAlgorithmType | undefined =
+      lbAlgo === "least_connections" || lbAlgo === "round_robin" ? lbAlgo : undefined;
+
+    this.config = {
+      ...DEFAULT_SIMULATION_CONFIG,
+      ...(inferredAlgo ? { routingAlgorithm: inferredAlgo } : {}),
+      ...config
+    };
 
     this.currentAlgorithm = this.config.routingAlgorithm === "least_connections"
       ? this.leastConnsAlgo
@@ -126,14 +139,31 @@ export class SimulationEngine {
     }
 
     return backendNodes.map(r => {
-      const dbConn = this.projectSnapshot.connections.find(
+      const downstreamConns = this.projectSnapshot.connections.filter(
         c => c.source === r.id && (c.type === "uses" || c.type === "dependency")
       );
+      const downstreamNodeIds = downstreamConns.map(c => c.target);
+
+      // Check if a Deployment manages this resource (e.g. Deployment -> Pod)
+      const managingConn = this.projectSnapshot.connections.find(
+        c => c.target === r.id && c.type === "manages"
+      );
+      const manager = managingConn ? this.getResource(managingConn.source) : undefined;
+      const rawReplicas =
+        manager?.configuration?.replicas ??
+        (r.type === "pod" || r.type === "deployment" ? r.configuration?.replicas : undefined);
+      const desiredReplicas =
+        rawReplicas !== undefined && !Number.isNaN(Number(rawReplicas))
+          ? Math.max(1, Math.min(20, Math.floor(Number(rawReplicas))))
+          : 1;
+
       return {
         id: r.id,
         name: r.configuration?.name || r.name || r.id,
         type: r.type,
-        databaseNodeId: dbConn?.target,
+        databaseNodeId: downstreamNodeIds[0],
+        downstreamNodeIds,
+        desiredReplicas,
         loadBalancerId: lbNode?.id
       };
     });
@@ -185,6 +215,8 @@ export class SimulationEngine {
     this.recoveryCount = 0;
     this.nextEventCounter = 1;
     this.nextRequestCounter = 1;
+    this.bootCompletedTick = undefined;
+    this.bootWaitLogged = false;
     this.activeEdgeIds.clear();
     this.activeRequestPaths = [];
 
@@ -249,6 +281,9 @@ export class SimulationEngine {
 
     if (config.autoscaling && this.autoscalingEngine) {
       this.autoscalingEngine.setConfig(this.config.autoscaling);
+      if (this.currentTick === 0 && (this.status === "idle" || this.status === "ready")) {
+        this.autoscalingEngine.initializeReplicas();
+      }
       if (prevAutoscalingEnabled !== undefined && prevAutoscalingEnabled !== this.config.autoscaling.enabled) {
         this.emitEvent({
           category: "autoscaling",
@@ -368,12 +403,31 @@ export class SimulationEngine {
     this.reconcileHealthState();
     this.processExecutionStages();
 
-    // Phase 2: Process traffic routing
-    this.processTrafficRouting();
+    const bootReady =
+      !this.config.respectBootOrder ||
+      this.plan.stages.length === 0 ||
+      this.currentStageIndex >= this.plan.stages.length;
+
+    if (bootReady && this.bootCompletedTick === undefined) {
+      this.bootCompletedTick = this.currentTick;
+    }
+
+    if (!bootReady && !this.bootWaitLogged) {
+      this.bootWaitLogged = true;
+      this.emitEvent({
+        category: "stage",
+        type: "BOOT_STAGE_WAIT",
+        severity: "INFO",
+        message: `Waiting for ${this.plan.stages.length} topological boot stage(s) to finish before routing application traffic.`
+      });
+    }
+
+    // Phase 2: Process traffic routing (only generate new requests once boot stages complete)
+    this.processTrafficRouting(bootReady);
     this.reconcileHealthState();
 
-    // Phase 3: Evaluate Autoscaling policy (if enabled)
-    if (this.config.autoscaling?.enabled) {
+    // Phase 3: Evaluate Autoscaling policy (if enabled & system booted)
+    if (this.config.autoscaling?.enabled && bootReady) {
       const scalingResult = this.autoscalingEngine.evaluateAndStep(this.currentTick);
       const dec = scalingResult.decision;
 
@@ -492,7 +546,7 @@ export class SimulationEngine {
           severity: "SUCCESS",
           message: `Stage ${stage.index}: Resource "${state.name}" successfully provisioned and ready for traffic.`
         });
-      } else if (state.state !== "completed") {
+      } else if (state.state !== "completed" && state.state !== "ready") {
         allStageResourcesCompleted = false;
       }
     }
@@ -512,16 +566,21 @@ export class SimulationEngine {
 
   /**
    * Simulates application request routing and load balancing:
-   * Client -> Load Balancer -> Selected Backend -> Database
+   * Client -> Load Balancer -> Selected Backend -> Database/Cache
    */
-  private processTrafficRouting(): void {
+  private processTrafficRouting(bootReady: boolean): void {
     // 1. Advance in-flight requests
     this.advanceInFlightRequests();
 
+    if (!bootReady) {
+      return;
+    }
+
     // 2. Generate new request if schedule dictates and limit not reached
+    const ticksSinceBoot = this.currentTick - (this.bootCompletedTick ?? this.currentTick);
     const shouldGenerate = 
       this.requests.length < this.config.totalRequests &&
-      (this.currentTick % this.config.requestIntervalTicks === 0);
+      (ticksSinceBoot % this.config.requestIntervalTicks === 0);
 
     if (shouldGenerate) {
       this.generateAndRouteRequest();
@@ -741,8 +800,6 @@ export class SimulationEngine {
       }
     }
 
-    this.activeRequestPaths.push([...req.path]);
-
     this.emitEvent({
       category: "routing",
       type: "REQUEST_ROUTED",
@@ -756,17 +813,56 @@ export class SimulationEngine {
       }
     });
 
-    // Check if target backend has a database/cache connection
-    const dbTargetId = rep?.databaseNodeId || this.projectSnapshot.connections.find(
-      c => c.source === connectionTargetId && (c.type === "uses" || c.type === "dependency")
-    )?.target;
+    // Discover all downstream data/cache dependencies connected from this backend
+    const allDownstreamIds = rep?.downstreamNodeIds && rep.downstreamNodeIds.length > 0
+      ? rep.downstreamNodeIds
+      : this.projectSnapshot.connections
+          .filter(c => c.source === connectionTargetId && (c.type === "uses" || c.type === "dependency"))
+          .map(c => c.target);
 
-    if (dbTargetId) {
-      req.databaseNodeId = dbTargetId;
-      req.path.push(dbTargetId);
-      const dbEdge = this.findConnection(connectionTargetId, dbTargetId);
-      if (dbEdge) this.activeEdgeIds.add(dbEdge.id);
+    if (allDownstreamIds.length > 0) {
+      const cacheIds = allDownstreamIds.filter(id => this.getResource(id)?.type === "cache");
+      const dbIds = allDownstreamIds.filter(id => this.getResource(id)?.type !== "cache");
+
+      // Deterministic cache hit on even requests when both cache and DB exist (or cache-only)
+      const isEvenRequest = this.requests.length % 2 === 0;
+      if (cacheIds.length > 0 && dbIds.length > 0 && isEvenRequest) {
+        req.cacheHit = true;
+        req.expectedProcessingTicks = Math.max(1, this.config.processingTicksPerRequest - 1);
+        req.downstreamNodeIds = [...cacheIds];
+        req.databaseNodeId = cacheIds[0];
+        this.emitEvent({
+          category: "resource",
+          type: "CACHE_HIT",
+          requestId: req.id,
+          resourceId: cacheIds[0],
+          severity: "SUCCESS",
+          message: `Cache HIT on "${resourceNames[cacheIds[0]] || cacheIds[0]}" for ${req.id} — bypassed database round-trip (${req.expectedProcessingTicks} ticks).`
+        });
+      } else {
+        req.downstreamNodeIds = [...allDownstreamIds];
+        req.databaseNodeId = dbIds[0] || cacheIds[0];
+        if (cacheIds.length > 0 && dbIds.length > 0) {
+          req.cacheHit = false;
+          this.emitEvent({
+            category: "resource",
+            type: "CACHE_MISS",
+            requestId: req.id,
+            resourceId: cacheIds[0],
+            severity: "INFO",
+            message: `Cache MISS on "${resourceNames[cacheIds[0]] || cacheIds[0]}" for ${req.id} — querying primary data store.`
+          });
+        }
+      }
+
+      for (const downId of req.downstreamNodeIds) {
+        req.path.push(downId);
+        const downEdge = this.findConnection(connectionTargetId, downId);
+        if (downEdge) this.activeEdgeIds.add(downEdge.id);
+      }
     }
+
+    this.activeRequestPaths.push([...req.path]);
   }
 
   /**
@@ -814,7 +910,8 @@ export class SimulationEngine {
 
       // Check if request processing time has elapsed
       const processingTicks = this.currentTick - (req.startedAtTick ?? req.createdAtTick);
-      if (processingTicks >= this.config.processingTicksPerRequest) {
+      const targetDuration = req.expectedProcessingTicks ?? this.config.processingTicksPerRequest;
+      if (processingTicks >= targetDuration) {
         req.state = "completed";
         req.completedAtTick = this.currentTick;
         req.latencyTicks = this.currentTick - req.createdAtTick;
@@ -829,16 +926,23 @@ export class SimulationEngine {
           }
         }
 
-        // Database/cache completion event if connected
-        if (req.databaseNodeId) {
-          const dbName = this.resourceStates.get(req.databaseNodeId)?.name || req.databaseNodeId;
+        // Database/cache completion event(s) if connected
+        const downstreamCompleted = req.downstreamNodeIds && req.downstreamNodeIds.length > 0
+          ? req.downstreamNodeIds
+          : (req.databaseNodeId ? [req.databaseNodeId] : []);
+
+        for (const downId of downstreamCompleted) {
+          const downName = this.resourceStates.get(downId)?.name || downId;
+          const downType = this.getResource(downId)?.type;
           this.emitEvent({
             category: "resource",
-            type: "DATABASE_OPERATION_COMPLETED",
+            type: downType === "cache" ? "CACHE_OPERATION_COMPLETED" : "DATABASE_OPERATION_COMPLETED",
             requestId: req.id,
-            resourceId: req.databaseNodeId,
+            resourceId: downId,
             severity: "SUCCESS",
-            message: `Database operation on "${dbName}" for request ${req.id} committed successfully.`
+            message: downType === "cache"
+              ? `Cache lookup/update on "${downName}" for request ${req.id} completed.`
+              : `Database operation on "${downName}" for request ${req.id} committed successfully.`
           });
         }
 
@@ -854,13 +958,22 @@ export class SimulationEngine {
       } else {
         // Still processing: keep active path visible
         this.activeRequestPaths.push([...req.path]);
-        for (let i = 0; i < req.path.length - 1; i++) {
-          const repFrom = this.autoscalingEngine?.getReplica(req.path[i]);
-          const repTo = this.autoscalingEngine?.getReplica(req.path[i + 1]);
-          const fromId = repFrom ? repFrom.baseResourceId : req.path[i];
-          const toId = repTo ? repTo.baseResourceId : req.path[i + 1];
-          const conn = this.findConnection(fromId, toId);
+        const hopSourceIds = [req.clientNodeId, ...(req.lbNodeId ? [req.lbNodeId] : [])];
+        if (req.targetNodeId) hopSourceIds.push(req.targetNodeId);
+
+        for (let i = 0; i < hopSourceIds.length - 1; i++) {
+          const conn = this.findConnection(hopSourceIds[i], hopSourceIds[i + 1]);
           if (conn) this.activeEdgeIds.add(conn.id);
+        }
+
+        const downIds = req.downstreamNodeIds && req.downstreamNodeIds.length > 0
+          ? req.downstreamNodeIds
+          : (req.databaseNodeId ? [req.databaseNodeId] : []);
+        if (baseId) {
+          for (const dId of downIds) {
+            const conn = this.findConnection(baseId, dId);
+            if (conn) this.activeEdgeIds.add(conn.id);
+          }
         }
       }
     }

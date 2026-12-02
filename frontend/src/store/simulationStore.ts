@@ -8,6 +8,7 @@ import type {
 } from "../engines/simulation/SimulationTypes";
 import { DEFAULT_SIMULATION_CONFIG } from "../engines/simulation/SimulationTypes";
 import type { AutoscalingConfig } from "../engines/simulation/autoscaling/AutoscalingTypes";
+import { DEFAULT_AUTOSCALING_CONFIG } from "../engines/simulation/autoscaling/AutoscalingTypes";
 
 export type AnalysisTab = "validation" | "simulation" | "metrics" | "autoscaling";
 
@@ -21,13 +22,14 @@ interface SimulationStoreState {
   timerId: number | null;
 
   // Actions
-  initSimulation: (project: CloudProject, config?: Partial<SimulationConfig>) => void;
+  initSimulation: (project: CloudProject, config?: Partial<SimulationConfig>, resetConfig?: boolean) => void;
   start: () => void;
   pause: () => void;
   step: () => void;
   reset: () => void;
   setSpeed: (speed: number) => void;
   setAlgorithm: (algorithm: RoutingAlgorithmType) => void;
+  setSimulationConfig: (config: Partial<SimulationConfig>) => void;
   toggleAutoscaling: () => void;
   setAutoscalingConfig: (config: Partial<AutoscalingConfig>) => void;
   injectFailure: (resourceId: string, reason?: string) => void;
@@ -52,15 +54,41 @@ export const useSimulationStore = create<SimulationStoreState>((set, get) => ({
   selectedEventId: null,
   timerId: null,
 
-  initSimulation: (project: CloudProject, configOverrides?: Partial<SimulationConfig>) => {
+  initSimulation: (project: CloudProject, configOverrides?: Partial<SimulationConfig>, resetConfig: boolean = false) => {
     // Stop any running timer
     const { timerId } = get();
     if (timerId !== null) {
       clearInterval(timerId);
     }
 
-    const currentConfig = get().snapshot?.config || DEFAULT_SIMULATION_CONFIG;
-    const engine = new SimulationEngine(project, { ...currentConfig, ...configOverrides });
+    let nextConfig: Partial<SimulationConfig>;
+    if (resetConfig || !get().snapshot) {
+      const baseDefaults: Partial<SimulationConfig> = {
+        totalRequests: DEFAULT_SIMULATION_CONFIG.totalRequests,
+        requestIntervalTicks: DEFAULT_SIMULATION_CONFIG.requestIntervalTicks,
+        processingTicksPerRequest: DEFAULT_SIMULATION_CONFIG.processingTicksPerRequest,
+        failFastOnError: DEFAULT_SIMULATION_CONFIG.failFastOnError,
+        respectBootOrder: DEFAULT_SIMULATION_CONFIG.respectBootOrder,
+        autoscaling: { ...DEFAULT_AUTOSCALING_CONFIG, ...configOverrides?.autoscaling }
+      };
+      nextConfig = {
+        ...baseDefaults,
+        ...configOverrides,
+        autoscaling: { ...DEFAULT_AUTOSCALING_CONFIG, ...configOverrides?.autoscaling }
+      };
+    } else {
+      const currentConfig = get().snapshot!.config;
+      nextConfig = {
+        ...currentConfig,
+        ...configOverrides,
+        autoscaling: {
+          ...currentConfig.autoscaling,
+          ...configOverrides?.autoscaling
+        }
+      };
+    }
+
+    const engine = new SimulationEngine(project, nextConfig);
     const snapshot = engine.getSnapshot();
 
     set({
@@ -158,6 +186,14 @@ export const useSimulationStore = create<SimulationStoreState>((set, get) => ({
     const { engine } = get();
     if (engine) {
       engine.setAlgorithm(algorithm);
+      set({ snapshot: engine.getSnapshot() });
+    }
+  },
+
+  setSimulationConfig: (configUpdates: Partial<SimulationConfig>) => {
+    const { engine } = get();
+    if (engine) {
+      engine.setConfig(configUpdates);
       set({ snapshot: engine.getSnapshot() });
     }
   },

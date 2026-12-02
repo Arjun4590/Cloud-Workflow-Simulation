@@ -38,9 +38,11 @@ interface WorkflowState {
 
   setAnalysisPanelOpen: (isOpen: boolean) => void;
   runAnalysis: () => void;
+  syncAnalysis: () => void;
   
   saveProject: () => void;
   loadProject: () => void;
+  clearProject: () => void;
   loadDemoScenario: (project: CloudProject, positions: NodePositions) => void;
   _saveToHistory: () => void;
 }
@@ -231,6 +233,13 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
     set({ validationResult, executionPlan, isAnalysisPanelOpen: true });
   },
 
+  syncAnalysis: () => {
+    const { project } = get();
+    const validationResult = ValidationEngine.validate(project);
+    const executionPlan = WorkflowEngine.buildExecutionPlan(project);
+    set({ validationResult, executionPlan });
+  },
+
   saveProject: () => {
     const { project, positions } = get();
     const dataToSave: ProjectState = { project, positions };
@@ -242,20 +251,36 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
       const saved = localStorage.getItem(STORAGE_KEY);
       if (saved) {
         const parsed = JSON.parse(saved) as ProjectState;
+        const validationResult = ValidationEngine.validate(parsed.project);
+        const executionPlan = WorkflowEngine.buildExecutionPlan(parsed.project);
         set({
           project: parsed.project,
           positions: parsed.positions,
           history: [],
           futureHistory: [],
           selectedResourceId: null,
-          validationResult: null,
-          executionPlan: null,
+          validationResult,
+          executionPlan,
           isAnalysisPanelOpen: false
         });
       }
     } catch (e) {
       console.error("Failed to load project from local storage", e);
     }
+  },
+
+  clearProject: () => {
+    get()._saveToHistory();
+    const fresh = getInitialState();
+    const validationResult = ValidationEngine.validate(fresh.project);
+    const executionPlan = WorkflowEngine.buildExecutionPlan(fresh.project);
+    set({
+      project: fresh.project,
+      positions: fresh.positions,
+      selectedResourceId: null,
+      validationResult,
+      executionPlan
+    });
   },
 
   loadDemoScenario: (project, positions) => {

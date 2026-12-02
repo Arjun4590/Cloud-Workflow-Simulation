@@ -1,9 +1,12 @@
 import React from "react";
 import { useWorkflowStore } from "../../store/workflowStore";
+import { useSimulationStore } from "../../store/simulationStore";
 import { RESOURCE_DEFINITIONS } from "../../config/resourceDefinitions";
+import type { RoutingAlgorithmType } from "../../engines/simulation/SimulationTypes";
 
 export default function PropertiesPanel() {
   const { project, selectedResourceId, updateResource } = useWorkflowStore();
+  const { setAlgorithm } = useSimulationStore();
   
   if (!selectedResourceId) {
     return null;
@@ -20,6 +23,9 @@ export default function PropertiesPanel() {
       ...resource.configuration,
       [fieldName]: value
     });
+    if (resource.type === "load_balancer" && fieldName === "algorithm") {
+      setAlgorithm(value as RoutingAlgorithmType);
+    }
   };
 
   const handleNameChange = (e: React.ChangeEvent<HTMLInputElement>) => {

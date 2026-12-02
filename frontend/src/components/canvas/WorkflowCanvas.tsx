@@ -4,6 +4,7 @@ import {
   MiniMap,
   Controls,
   Background,
+  MarkerType,
   useNodesState,
   useEdgesState,
   ReactFlowProvider
@@ -63,16 +64,48 @@ function Canvas() {
     setNodes(newNodes);
 
     const activeEdgeSet = new Set(snapshot?.activeEdgeIds || []);
+    const edgeColors: Record<ConnectionType, string> = {
+      dependency: '#6366f1',
+      manages: '#9333ea',
+      routes_to: '#0284c7',
+      uses: '#0d9488',
+      contains: '#94a3b8',
+      exposes: '#f59e0b'
+    };
+
     const newEdges: Edge[] = project.connections.map(conn => {
       const isActive = activeEdgeSet.has(conn.id);
+      const baseColor = edgeColors[conn.type] || '#94a3b8';
+      const strokeColor = isActive ? '#2563eb' : baseColor;
       return {
         id: conn.id,
         source: conn.source,
         target: conn.target,
+        label: conn.type,
         animated: isActive,
+        labelStyle: {
+          fill: isActive ? '#1d4ed8' : '#475569',
+          fontSize: 10,
+          fontWeight: 600,
+          fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace'
+        },
+        labelBgStyle: {
+          fill: '#ffffff',
+          fillOpacity: 0.9,
+          stroke: isActive ? '#93c5fd' : '#e2e8f0',
+          strokeWidth: 1
+        },
+        labelBgPadding: [5, 2],
+        labelBgBorderRadius: 4,
+        markerEnd: {
+          type: MarkerType.ArrowClosed,
+          color: strokeColor,
+          width: 16,
+          height: 16
+        },
         style: isActive
-          ? { stroke: '#2563eb', strokeWidth: 3.5 }
-          : { stroke: '#94a3b8', strokeWidth: 2 }
+          ? { stroke: '#2563eb', strokeWidth: 3 }
+          : { stroke: baseColor, strokeWidth: 1.8 }
       };
     });
     setEdges(newEdges);

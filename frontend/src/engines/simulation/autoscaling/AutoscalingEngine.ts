@@ -12,6 +12,8 @@ export interface BaseBackendModel {
   name: string;
   type: string;
   databaseNodeId?: string;
+  downstreamNodeIds?: string[];
+  desiredReplicas?: number;
   loadBalancerId?: string;
 }
 
@@ -37,6 +39,9 @@ export class AutoscalingEngine {
 
   public setConfig(config: AutoscalingConfig): void {
     this.config = { ...config };
+    for (const replica of this.replicas.values()) {
+      replica.modeledCapacity = this.config.modeledCapacityPerReplica;
+    }
   }
 
   public getConfig(): AutoscalingConfig {
@@ -59,10 +64,36 @@ export class AutoscalingEngine {
 
     if (this.baseBackends.length === 0) return;
 
-    // Determine initial count
-    const initialCount = this.config.enabled
-      ? Math.max(this.config.minReplicas, Math.min(this.config.maxReplicas, this.config.initialReplicas))
-      : this.baseBackends.length;
+    if (!this.config.enabled) {
+      for (const base of this.baseBackends) {
+        const count = Math.max(1, Math.min(20, Math.floor(base.desiredReplicas ?? 1)));
+        for (let rIdx = 0; rIdx < count; rIdx++) {
+          const isPrimary = rIdx === 0;
+          const replicaId = isPrimary ? base.id : `${base.id}-rep-${this.replicaCounter++}`;
+          const replica: VirtualReplica = {
+            id: replicaId,
+            baseResourceId: base.id,
+            name: isPrimary ? base.name : `${base.name} (Replica ${rIdx + 1})`,
+            state: "ready",
+            isFailed: false,
+            activeRequests: 0,
+            handledRequests: 0,
+            failedRequests: 0,
+            modeledCapacity: this.config.modeledCapacityPerReplica,
+            createdTick: 0,
+            readyTick: 0,
+            databaseNodeId: base.databaseNodeId,
+            downstreamNodeIds: base.downstreamNodeIds
+          };
+          this.replicas.set(replicaId, replica);
+          this.totalCreatedCount++;
+        }
+      }
+      return;
+    }
+
+    // Determine initial count when autoscaling is enabled
+    const initialCount = Math.max(this.config.minReplicas, Math.min(this.config.maxReplicas, this.config.initialReplicas));
 
     for (let i = 0; i < initialCount; i++) {
       const baseIndex = i % this.baseBackends.length;
@@ -83,7 +114,8 @@ export class AutoscalingEngine {
         modeledCapacity: this.config.modeledCapacityPerReplica,
         createdTick: 0,
         readyTick: 0,
-        databaseNodeId: base.databaseNodeId
+        databaseNodeId: base.databaseNodeId,
+        downstreamNodeIds: base.downstreamNodeIds
       };
 
       this.replicas.set(replicaId, replica);
@@ -237,7 +269,8 @@ export class AutoscalingEngine {
           modeledCapacity: this.config.modeledCapacityPerReplica,
           createdTick: currentTick,
           readyTick: currentTick + this.config.startupDelayTicks,
-          databaseNodeId: base.databaseNodeId
+          databaseNodeId: base.databaseNodeId,
+          downstreamNodeIds: base.downstreamNodeIds
         };
 
         this.replicas.set(replicaId, newReplica);

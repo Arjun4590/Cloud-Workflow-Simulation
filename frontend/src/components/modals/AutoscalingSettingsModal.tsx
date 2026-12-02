@@ -1,6 +1,7 @@
 import React, { useState } from "react";
-import { X, Sliders, CheckCircle2, AlertCircle, Info, Cpu, RefreshCw } from "lucide-react";
+import { X, Sliders, CheckCircle2, AlertCircle, Info, Cpu, RefreshCw, Zap } from "lucide-react";
 import { useSimulationStore } from "../../store/simulationStore";
+import { DEFAULT_SIMULATION_CONFIG } from "../../engines/simulation/SimulationTypes";
 import type { AutoscalingConfig } from "../../engines/simulation/autoscaling/AutoscalingTypes";
 import { validateAutoscalingConfig, DEFAULT_AUTOSCALING_CONFIG } from "../../engines/simulation/autoscaling/AutoscalingTypes";
 
@@ -15,10 +16,14 @@ export default function AutoscalingSettingsModal({ isOpen, onClose }: Props) {
 }
 
 function AutoscalingModalContent({ onClose }: { onClose: () => void }) {
-  const { snapshot, setAutoscalingConfig, toggleAutoscaling, isPlaying } = useSimulationStore();
+  const { snapshot, setAutoscalingConfig, setSimulationConfig, toggleAutoscaling, isPlaying } = useSimulationStore();
   const currentConfig: AutoscalingConfig = snapshot?.config.autoscaling || DEFAULT_AUTOSCALING_CONFIG;
 
   const [form, setForm] = useState<AutoscalingConfig>({ ...currentConfig });
+  const [totalRequests, setTotalRequests] = useState<number>(snapshot?.config.totalRequests ?? DEFAULT_SIMULATION_CONFIG.totalRequests);
+  const [requestIntervalTicks, setRequestIntervalTicks] = useState<number>(snapshot?.config.requestIntervalTicks ?? DEFAULT_SIMULATION_CONFIG.requestIntervalTicks);
+  const [processingTicksPerRequest, setProcessingTicksPerRequest] = useState<number>(snapshot?.config.processingTicksPerRequest ?? DEFAULT_SIMULATION_CONFIG.processingTicksPerRequest);
+  const [respectBootOrder, setRespectBootOrder] = useState<boolean>(snapshot?.config.respectBootOrder ?? DEFAULT_SIMULATION_CONFIG.respectBootOrder);
   const [errors, setErrors] = useState<string[]>([]);
 
   const handleFieldChange = (field: keyof AutoscalingConfig, value: any) => {
@@ -37,12 +42,43 @@ function AutoscalingModalContent({ onClose }: { onClose: () => void }) {
       return;
     }
 
+    setSimulationConfig({
+      totalRequests: Math.max(1, Math.min(200, totalRequests)),
+      requestIntervalTicks: Math.max(1, Math.min(20, requestIntervalTicks)),
+      processingTicksPerRequest: Math.max(1, Math.min(20, processingTicksPerRequest)),
+      respectBootOrder
+    });
     setAutoscalingConfig(form);
     onClose();
   };
 
   const handleResetDefaults = () => {
     setForm({ ...DEFAULT_AUTOSCALING_CONFIG, enabled: form.enabled });
+    setTotalRequests(DEFAULT_SIMULATION_CONFIG.totalRequests);
+    setRequestIntervalTicks(DEFAULT_SIMULATION_CONFIG.requestIntervalTicks);
+    setProcessingTicksPerRequest(DEFAULT_SIMULATION_CONFIG.processingTicksPerRequest);
+    setRespectBootOrder(DEFAULT_SIMULATION_CONFIG.respectBootOrder);
+    setErrors([]);
+  };
+
+  const handleHighLoadPreset = () => {
+    const updated: AutoscalingConfig = {
+      ...form,
+      enabled: true,
+      minReplicas: 2,
+      initialReplicas: 2,
+      maxReplicas: 5,
+      scaleOutThreshold: 70,
+      scaleInThreshold: 25,
+      scaleOutCooldown: 2,
+      scaleInCooldown: 3,
+      modeledCapacityPerReplica: 2,
+      startupDelayTicks: 0
+    };
+    setForm(updated);
+    setTotalRequests(24);
+    setRequestIntervalTicks(1);
+    setProcessingTicksPerRequest(4);
     setErrors([]);
   };
 
@@ -59,8 +95,8 @@ function AutoscalingModalContent({ onClose }: { onClose: () => void }) {
               <Sliders size={18} />
             </div>
             <div>
-              <h2 className="text-sm font-bold text-slate-800">Autoscaling Policy & Thresholds</h2>
-              <p className="text-[11px] text-slate-500">Configure simulated cluster elasticity, thresholds, and cooldowns</p>
+              <h2 className="text-sm font-bold text-slate-800">Simulation Workload & Autoscaling</h2>
+              <p className="text-[11px] text-slate-500">Configure traffic volume, latency, boot ordering, and elasticity rules</p>
             </div>
           </div>
           <button 
@@ -286,6 +322,80 @@ function AutoscalingModalContent({ onClose }: { onClose: () => void }) {
                 <span className="text-slate-500 text-[10px]">reqs</span>
               </div>
             </div>
+          </div>
+
+          {/* Workload & Traffic Model Section */}
+          <div className="space-y-2 pt-2 border-t border-slate-200">
+            <div className="flex items-center justify-between">
+              <h3 className="font-bold text-slate-700 uppercase tracking-wider text-[10px]">5. Traffic Workload & Boot Order</h3>
+              <button
+                type="button"
+                onClick={handleHighLoadPreset}
+                className="text-[10px] bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold px-2 py-0.5 rounded border border-indigo-200 flex items-center gap-1 transition-colors"
+                title="Configure bursty traffic + autoscale thresholds ideal for demonstrating live scale-out on custom architectures"
+              >
+                <Zap size={10} /> Apply High-Load Preset
+              </button>
+            </div>
+            <div className="grid grid-cols-3 gap-3">
+              <div>
+                <label className="block text-slate-600 font-semibold mb-1">Total Requests</label>
+                <input
+                  type="number"
+                  min="1"
+                  max="200"
+                  value={totalRequests}
+                  onChange={(e) => setTotalRequests(parseInt(e.target.value) || 1)}
+                  className="w-full bg-slate-50 border border-slate-300 rounded px-2.5 py-1.5 font-mono text-slate-800 focus:bg-white focus:border-indigo-500 focus:outline-none"
+                />
+                <span className="text-[10px] text-slate-400">Requests to emit</span>
+              </div>
+
+              <div>
+                <label className="block text-slate-600 font-semibold mb-1">Arrival Interval</label>
+                <div className="flex items-center space-x-1">
+                  <input
+                    type="number"
+                    min="1"
+                    max="20"
+                    value={requestIntervalTicks}
+                    onChange={(e) => setRequestIntervalTicks(parseInt(e.target.value) || 1)}
+                    className="w-full bg-slate-50 border border-slate-300 rounded px-2 py-1.5 font-mono text-slate-800 focus:bg-white focus:border-indigo-500 focus:outline-none"
+                  />
+                  <span className="text-slate-500 text-[10px]">ticks</span>
+                </div>
+                <span className="text-[10px] text-slate-400">1 = every tick</span>
+              </div>
+
+              <div>
+                <label className="block text-slate-600 font-semibold mb-1">Service Latency</label>
+                <div className="flex items-center space-x-1">
+                  <input
+                    type="number"
+                    min="1"
+                    max="20"
+                    value={processingTicksPerRequest}
+                    onChange={(e) => setProcessingTicksPerRequest(parseInt(e.target.value) || 1)}
+                    className="w-full bg-slate-50 border border-slate-300 rounded px-2 py-1.5 font-mono text-slate-800 focus:bg-white focus:border-indigo-500 focus:outline-none"
+                  />
+                  <span className="text-slate-500 text-[10px]">ticks</span>
+                </div>
+                <span className="text-[10px] text-slate-400">Work per request</span>
+              </div>
+            </div>
+
+            <label className="flex items-center justify-between p-2.5 bg-slate-50 rounded border border-slate-200 cursor-pointer">
+              <div>
+                <div className="font-semibold text-slate-700">Enforce Topological Boot Order</div>
+                <div className="text-[10px] text-slate-500">Wait for Kahn's dependency stages to complete before routing client requests</div>
+              </div>
+              <input
+                type="checkbox"
+                checked={respectBootOrder}
+                onChange={(e) => setRespectBootOrder(e.target.checked)}
+                className="h-4 w-4 accent-indigo-600 rounded cursor-pointer"
+              />
+            </label>
           </div>
 
           {/* Footer Actions */}

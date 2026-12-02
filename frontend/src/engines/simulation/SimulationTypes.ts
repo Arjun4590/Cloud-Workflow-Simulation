@@ -72,6 +72,9 @@ export interface SimulatedRequest {
   lbNodeId?: string;
   targetNodeId?: string;
   databaseNodeId?: string;
+  downstreamNodeIds?: string[];
+  cacheHit?: boolean;
+  expectedProcessingTicks?: number;
   state: RequestRuntimeState;
   createdAtTick: number;
   startedAtTick?: number;
@@ -116,6 +119,7 @@ export interface SimulationConfig {
   processingTicksPerRequest: number; // how many ticks a backend takes to process
   routingAlgorithm: RoutingAlgorithmType;
   failFastOnError: boolean;
+  respectBootOrder: boolean;
   seed?: number;
   autoscaling: AutoscalingConfig;
 }
@@ -126,6 +130,7 @@ export const DEFAULT_SIMULATION_CONFIG: SimulationConfig = {
   processingTicksPerRequest: 3,
   routingAlgorithm: "round_robin",
   failFastOnError: false,
+  respectBootOrder: true,
   autoscaling: DEFAULT_AUTOSCALING_CONFIG
 };
 

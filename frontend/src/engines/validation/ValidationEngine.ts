@@ -115,6 +115,18 @@ export class ValidationEngine {
           });
         }
       }
+
+      if (res.type === "network" || res.type === "subnet") {
+        const cidr = res.configuration.cidr;
+        if (cidr && !this.isValidIpv4Cidr(String(cidr))) {
+          issues.push({
+            code: "INVALID_CIDR",
+            severity: "ERROR",
+            message: `${def.label} "${res.configuration.name}" has an invalid IPv4 CIDR block "${cidr}" (expected e.g. 10.0.0.0/16).`,
+            resourceId: res.id
+          });
+        }
+      }
       
       // General required fields checking based on definitions if we added required flag
       // Assuming name is always required
@@ -188,17 +200,32 @@ export class ValidationEngine {
       // Here we implement semantic checks based on the rules.
       
       if (res.type === "container") {
-        const hasImage = incoming.some(c => {
-          const sourceRes = resourceMap.get(c.source);
-          return sourceRes?.type === "image" && c.type === "dependency";
-        });
-        if (!hasImage) {
+        const imageDeps = incoming
+          .map(c => ({ conn: c, source: resourceMap.get(c.source) }))
+          .filter(item => item.source?.type === "image" && item.conn.type === "dependency");
+
+        if (imageDeps.length === 0) {
           issues.push({
             code: "MISSING_DEPENDENCY",
             severity: "ERROR",
             message: `Container "${res.configuration.name}" requires a Container Image dependency.`,
             resourceId: res.id
           });
+        } else if (res.configuration.image) {
+          const configuredImage = String(res.configuration.image).trim();
+          const matchesAnyImage = imageDeps.some(({ source }) => {
+            const imgName = String(source?.configuration?.name || "").trim();
+            return imgName.length > 0 && configuredImage.includes(imgName);
+          });
+          if (!matchesAnyImage) {
+            const expectedName = imageDeps[0].source?.configuration?.name;
+            issues.push({
+              code: "IMAGE_MISMATCH",
+              severity: "WARNING",
+              message: `Container "${res.configuration.name}" specifies image "${configuredImage}", which does not match linked image "${expectedName}".`,
+              resourceId: res.id
+            });
+          }
         }
       }
 
@@ -212,6 +239,30 @@ export class ValidationEngine {
             message: `Service "${res.configuration.name}" does not target any Pods or workloads.`,
             resourceId: res.id
           });
+        } else if (res.configuration.targetPort !== undefined) {
+          const serviceTargetPort = Number(res.configuration.targetPort);
+          for (const route of outgoing) {
+            const pod = resourceMap.get(route.target);
+            if (!pod) continue;
+            const podContainers = (incomingConnectionsByTarget.get(pod.id) || [])
+              .filter(c => c.type === "dependency")
+              .map(c => resourceMap.get(c.source))
+              .filter(r => r?.type === "container");
+
+            for (const cnt of podContainers) {
+              if (cnt?.configuration?.port !== undefined && !Number.isNaN(serviceTargetPort)) {
+                const containerPort = Number(cnt.configuration.port);
+                if (containerPort !== serviceTargetPort) {
+                  issues.push({
+                    code: "PORT_MISMATCH",
+                    severity: "WARNING",
+                    message: `Service "${res.configuration.name}" targetPort (${serviceTargetPort}) does not match Container "${cnt.configuration.name}" port (${containerPort}).`,
+                    resourceId: res.id
+                  });
+                }
+              }
+            }
+          }
         }
       }
       
@@ -274,5 +325,13 @@ export class ValidationEngine {
         }
       }
     }
+  }
+
+  private static isValidIpv4Cidr(cidr: string): boolean {
+    const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/.exec(cidr.trim());
+    if (!match) return false;
+    const octets = [Number(match[1]), Number(match[2]), Number(match[3]), Number(match[4])];
+    const prefix = Number(match[5]);
+    return octets.every(o => o >= 0 && o <= 255) && prefix >= 0 && prefix <= 32;
   }
 }

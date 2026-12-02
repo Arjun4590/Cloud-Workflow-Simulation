@@ -40,10 +40,11 @@ export const RESOURCE_DEFINITIONS: Record<ResourceType, ResourceDefinition> = {
       { name: "algorithm", label: "Algorithm", type: "select", options: ["round_robin", "least_connections"], defaultValue: "round_robin" }
     ],
     acceptsIncoming: {
-      routes_to: ["frontend", "api"]
+      routes_to: ["frontend", "api"],
+      contains: ["subnet"]
     },
     acceptsOutgoing: {
-      routes_to: ["service", "backend"]
+      routes_to: ["service", "backend", "api"]
     }
   },
   network: {
@@ -213,7 +214,7 @@ export const RESOURCE_DEFINITIONS: Record<ResourceType, ResourceDefinition> = {
       { name: "targetPort", label: "Target Port", type: "number", defaultValue: 8080 }
     ],
     acceptsIncoming: {
-      routes_to: ["load_balancer"],
+      routes_to: ["load_balancer", "frontend", "api"],
       contains: ["cluster"]
     },
     acceptsOutgoing: {
@@ -231,7 +232,7 @@ export const RESOURCE_DEFINITIONS: Record<ResourceType, ResourceDefinition> = {
       { name: "framework", label: "Framework", type: "text", defaultValue: "react" }
     ],
     acceptsOutgoing: {
-      routes_to: ["api", "backend", "load_balancer"]
+      routes_to: ["api", "backend", "load_balancer", "service"]
     }
   },
   backend: {
@@ -265,7 +266,7 @@ export const RESOURCE_DEFINITIONS: Record<ResourceType, ResourceDefinition> = {
       routes_to: ["frontend", "load_balancer"]
     },
     acceptsOutgoing: {
-      routes_to: ["backend"]
+      routes_to: ["backend", "load_balancer", "service"]
     }
   },
   sql_database: {
@@ -281,7 +282,8 @@ export const RESOURCE_DEFINITIONS: Record<ResourceType, ResourceDefinition> = {
       { name: "storage", label: "Storage", type: "text", defaultValue: "10GB" }
     ],
     acceptsIncoming: {
-      uses: ["backend"]
+      uses: ["backend"],
+      contains: ["subnet"]
     }
   },
   nosql_database: {
@@ -297,7 +299,8 @@ export const RESOURCE_DEFINITIONS: Record<ResourceType, ResourceDefinition> = {
       { name: "storage", label: "Storage", type: "text", defaultValue: "10GB" }
     ],
     acceptsIncoming: {
-      uses: ["backend"]
+      uses: ["backend"],
+      contains: ["subnet"]
     }
   },
   cache: {
@@ -312,7 +315,8 @@ export const RESOURCE_DEFINITIONS: Record<ResourceType, ResourceDefinition> = {
       { name: "port", label: "Port", type: "number", defaultValue: 6379 }
     ],
     acceptsIncoming: {
-      uses: ["backend"]
+      uses: ["backend"],
+      contains: ["subnet"]
     }
   }
 };
